@@ -1,0 +1,447 @@
+import { parsePackageManifest, throwError } from "./util.js";
+import { decode, encode } from "@jridgewell/sourcemap-codec";
+import { existsSync, readdirSync, readFileSync, realpathSync } from "node:fs";
+import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
+import { ResolverFactory } from "oxc-resolver";
+import { isProductionEnv, withEnvironment } from "./presets.js";
+const nodeConditions = ["import", "node", "default"];
+export const scriptExtensions = [
+    ".ts",
+    ".tsx",
+    ".mts",
+    ".cts",
+    ".js",
+    ".jsx",
+    ".mjs",
+    ".cjs"
+];
+const isRelativeOrAbsolute = (specifier) => /^\.{0,2}\//.test(specifier) || isAbsolute(specifier);
+export const createNodeHost = (opts) => {
+    const resolveOptions = {
+        conditionNames: opts?.conditions ?? nodeConditions,
+        extensions: [...scriptExtensions, ".json"],
+        extensionAlias: {
+            ".js": [".ts", ".tsx", ".js"],
+            ".jsx": [".tsx", ".jsx"],
+            ".mjs": [".mts", ".mjs"],
+            ".cjs": [".cts", ".cjs"]
+        }
+    };
+    const resolver = new ResolverFactory({
+        ...resolveOptions,
+        tsconfig: opts?.tsconfig ?
+            { configFile: opts.tsconfig, references: "auto" }
+            : "auto"
+    });
+    let resolverWithoutTsconfig;
+    const tsconfigsByDir = {};
+    const tsconfigIn = (dir) => {
+        if (dir in tsconfigsByDir)
+            return tsconfigsByDir[dir];
+        const tsconfig = join(dir, "tsconfig.json");
+        return (tsconfigsByDir[dir] =
+            existsSync(tsconfig) ? tsconfig
+                : dir === dirname(dir) ? undefined
+                    : tsconfigIn(dirname(dir)));
+    };
+    // each tsconfig's resolver for a file its `include` leaves out
+    const resolversByTsconfig = {};
+    // the resolver keeps what it found of a file, there or not, for as long as
+    // it lives, so an answer is kept as long: following a program's validators
+    // asks for the same one thousands of times, each a realpath
+    const resolved = new Map();
+    const resolve = (specifier, importer) => {
+        if (!isAbsolute(importer))
+            return;
+        let result = resolver.resolveFileSync(importer, specifier);
+        // a tsconfig the resolver can't load fails every resolution
+        if (result.error && /tsconfig/i.test(result.error)) {
+            resolverWithoutTsconfig ??= resolver.cloneWithOptions(resolveOptions);
+            result = resolverWithoutTsconfig.resolveFileSync(importer, specifier);
+        }
+        // e.g. `@app/schemas` from tests/user.test.ts, where tsconfig.json
+        // includes only src: TypeScript applies its `paths` to no file outside
+        // `include`, but esbuild, Bun and a bundler's alias for the same
+        // names apply them to every file under it, so the nearest's are tried
+        if (!result.path && !opts?.tsconfig && !isRelativeOrAbsolute(specifier)) {
+            const tsconfig = tsconfigIn(dirname(importer));
+            if (tsconfig) {
+                try {
+                    // a resolver of its own, as a clone shares what the first found
+                    const outside = (resolversByTsconfig[tsconfig] ??=
+                        new ResolverFactory({
+                            ...resolveOptions,
+                            tsconfig: { configFile: tsconfig, references: "auto" }
+                        })).resolveFileSync(importer, specifier);
+                    if (outside.path)
+                        result = outside;
+                }
+                catch {
+                    // one it can't load, which resolves nothing
+                }
+            }
+        }
+        // it keeps an importer's 8.3 names, which another importer may not have
+        return result.path && realPathOf(result.path);
+    };
+    return {
+        resolve: (specifier, importer) => {
+            const key = `${importer}\0${specifier}`;
+            if (!resolved.has(key))
+                resolved.set(key, resolve(specifier, importer));
+            return resolved.get(key);
+        },
+        readFile,
+        tsconfigOf: importer => opts?.tsconfig ??
+            (isAbsolute(importer) ? tsconfigIn(dirname(importer)) : undefined)
+    };
+};
+// a development build's, whose arktype/runtime has Node print errors as issues
+export const createDevelopmentHost = (opts) => createNodeHost({
+    ...opts,
+    conditions: [...(opts?.conditions ?? nodeConditions), "development"]
+});
+export const readFile = (path) => existsSync(path) ? readFileSync(path, "utf8") : undefined;
+// `"ark": { "aot": true }`
+export const optsIn = (manifest, path, warn) => {
+    if (manifest === undefined)
+        return false;
+    try {
+        return (parsePackageManifest(manifest, path ?? "package.json").ark?.aot === true);
+    }
+    catch (e) {
+        warn?.(`precompile: ${e.message}; ignoring it for dependency precompilation`);
+        return false;
+    }
+};
+// what a dependency's imports of arktype resolve to where it runs on arktype
+export const islandDependencySpecifier = "arktype/internal/islandDependency.js";
+export const runsOnArktype = (importer, dependencies, namesByDir) => {
+    // only a program running one on arktype reads a manifest for it
+    if (!importer || !Object.values(dependencies ?? {}).includes("arktype"))
+        return false;
+    const file = importer.split("?")[0];
+    const name = dependencyOf(file)?.[1] ?? workspacePackageNameOf(file, namesByDir);
+    return !!name && dependencies[name] === "arktype";
+};
+// a workspace links a package to its own directory, which pnpm, npm and yarn
+// all do under the name its manifest declares, and a bundler reads its
+// modules by their real paths, which name no node_modules. So the manifest
+// names it: the nearest declaring a name, as a nameless one, like the
+// { "type": "module" } a dual package writes into dist/esm, only scopes files
+export const workspacePackageNameOf = (file, namesByDir = {}) => {
+    if (!isAbsolute(file))
+        return;
+    const nameIn = (dir) => {
+        if (dir in namesByDir)
+            return namesByDir[dir];
+        let name;
+        try {
+            const manifestPath = join(dir, "package.json");
+            const manifest = readFile(manifestPath);
+            if (manifest !== undefined)
+                name = parsePackageManifest(manifest, manifestPath).name;
+        }
+        catch {
+            // one that doesn't parse names nothing
+        }
+        return (namesByDir[dir] =
+            typeof name === "string" ? name
+                : dir === dirname(dir) ? undefined
+                    : nameIn(dirname(dir)));
+    };
+    return nameIn(dirname(file));
+};
+const dependencyNameOf = (importer) => importer && dependencyOf(importer.split("?")[0])?.[1];
+// from the innermost node_modules the file names a package in
+export const dependencyOf = (file) => {
+    const starts = [...file.matchAll(nodeModulesSegment)];
+    for (let i = starts.length - 1; i >= 0; i--) {
+        packageInNodeModules.lastIndex = starts[i].index;
+        const match = packageInNodeModules.exec(file);
+        if (match) {
+            return [
+                file.slice(0, packageInNodeModules.lastIndex),
+                match[1].replace("\\", "/")
+            ];
+        }
+    }
+};
+// a leading .* would backtrack across a long path once per character
+const nodeModulesSegment = /[/\\]node_modules(?=[/\\])/g;
+const packageInNodeModules = /[/\\]node_modules[/\\]((?:@[^/\\]+[/\\])?[^/\\]+)/y;
+const viteVersionQuery = /\?v=[\da-f]+$/;
+// Vite writes / on Windows, and an entry keeps a symlink or 8.3 name like
+// RUNNER~1 where its imports don't
+export const fileOf = (id) => isAbsolute(id) ? realPathOf(id.replace(viteVersionQuery, "")) : id;
+export const realPathOf = (path) => {
+    try {
+        return realpathSync.native(path);
+    }
+    catch {
+        return resolve(path);
+    }
+};
+export const printablePathOf = (from, to) => relative(from, to).split(sep).join("/");
+export const projectOf = (cwd) => {
+    let project = cwd;
+    while (!existsSync(join(project, "package.json")) &&
+        project !== dirname(project))
+        project = dirname(project);
+    return project;
+};
+// each package a root reaches through what it declares, with its manifest
+const reachedFrom = function* (start, name, readsDevDependencies, leaves = [], warn) {
+    const packages = [[start, name]];
+    const visited = new Set([realPathOf(start)]);
+    for (let i = 0; i < packages.length; i++) {
+        const [root, name] = packages[i];
+        const manifestPath = join(root, "package.json");
+        const manifest = readFile(manifestPath);
+        if (manifest === undefined)
+            continue;
+        let parsed;
+        try {
+            parsed = parsePackageManifest(manifest, manifestPath);
+        }
+        catch (e) {
+            warn?.(`precompile: ${e.message}; ignoring it for dependency precompilation`);
+            continue;
+        }
+        yield [root, name, manifest, parsed];
+        const { dependencies, devDependencies, optionalDependencies, peerDependencies } = parsed;
+        for (const dependency in {
+            ...dependencies,
+            // a dependency's devDependencies aren't installed
+            ...(!i && readsDevDependencies && devDependencies),
+            ...optionalDependencies,
+            ...peerDependencies
+        }) {
+            if (leaves.includes(dependency))
+                continue;
+            const dependencyRoot = packageRootOf(dependency, root);
+            if (dependencyRoot && !visited.has(dependencyRoot)) {
+                visited.add(dependencyRoot);
+                packages.push([dependencyRoot, dependency]);
+            }
+        }
+    }
+};
+// for a host that must be told before the build which packages it transforms
+export const optedInPackagesOf = (cwd, dependencies, warn = console.warn) => {
+    const result = Object.keys(dependencies ?? {}).filter(name => dependencies[name] === "aot");
+    // every package the project reaches, as one that doesn't opt in may depend on one that does
+    for (const [, name, , parsed] of reachedFrom(projectOf(cwd), "", true, [], warn)) {
+        if (name && parsed.ark?.aot === true && !result.includes(name))
+            result.push(name);
+    }
+    return result;
+};
+const arktypeEntries = ["arktype"];
+// as an import, not as the vendor name a package compares a schema's to
+const importOfArktype = /(?:\bfrom\s*|\bimport\s*\(?\s*|require\s*\(\s*)["'`](?:arktype|@ark\/schema)(?:\/[^"'`]*)?["'`]/;
+// a package's JavaScript, which Node runs wherever the package is
+const javaScriptFile = /\.[cm]?js$/;
+// and the source a workspace package's exports may name, which Node strips
+// the types of only outside node_modules, so a published package's .ts, like
+// a test it ships importing arktype it lists as a devDependency, never runs.
+// A declaration only names arktype's types
+const scriptFile = /(?<!\.d)\.(?:[cm]?[jt]s|[jt]sx)$/;
+const importsArktype = (dir, readsSource) => readdirSync(dir, { withFileTypes: true }).some(entry => entry.isDirectory() ?
+    entry.name !== "node_modules" &&
+        importsArktype(join(dir, entry.name), readsSource)
+    : (readsSource ? scriptFile : javaScriptFile).test(entry.name) &&
+        importOfArktype.test(readFile(join(dir, entry.name)) ?? ""));
+// a package left to Node loads what it imports from Node, so it may load
+// arktype. Its manifest only says whose code to read, as many declare arktype
+// without importing it, to read a Type they're passed, like @orpc/arktype.
+// For a package left external by name, whichever of its subpaths is imported
+export const dependsOnArktype = (name, from) => {
+    const start = packageRootOf(name, from);
+    if (!start)
+        return false;
+    if (arktypeEntries.includes(name))
+        return true;
+    for (const [root, , manifest] of reachedFrom(start, name, false, arktypeEntries)) {
+        if (arktypeEntries.some(entry => manifest.includes(`"${entry}"`)) &&
+            // a root is real, so a workspace package's names no node_modules
+            importsArktype(root, !/[/\\]node_modules[/\\]/.test(root)))
+            return true;
+    }
+    return false;
+};
+// each import, or a call that may import anything, with no specifier
+const importOrComputed = /(?:\bfrom\s*|\bimport\s*\(?\s*|require\s*\(\s*)["'`]([^\s"$'`]+)["'`]|\bimport\s*\(|require\s*\(/g;
+let nodeHost;
+// each module a specifier loads that imports arktype or computes what it loads,
+// as a package may import it only from a subpath the program doesn't, like
+// t3-env's presets-arktype: none where it can't load arktype, and the specifier
+// where its modules can't be read
+export const modulesLoadingArktype = (specifier, from) => {
+    const name = packageNameOf(specifier);
+    if (!dependsOnArktype(name, from))
+        return [];
+    if (arktypeEntries.includes(name))
+        return [specifier];
+    const host = (nodeHost ??= createNodeHost());
+    const entry = host.resolve(specifier, join(from, "_"));
+    if (!entry)
+        return [specifier];
+    const modules = new Set();
+    const seen = new Set();
+    const read = (file) => {
+        if (seen.has(file))
+            return;
+        seen.add(file);
+        for (const [, imported] of (host.readFile(file) ?? "").matchAll(importOrComputed)) {
+            if (!imported || arktypeEntries.includes(packageNameOf(imported)))
+                modules.add(file);
+            else {
+                const resolved = host.resolve(imported, file);
+                if (resolved)
+                    read(resolved);
+            }
+        }
+    };
+    read(entry);
+    return [...modules];
+};
+export const packageRootOf = (name, from) => {
+    for (let dir = from;; dir = dirname(dir)) {
+        const root = join(dir, "node_modules", name);
+        if (basename(dir) !== "node_modules" &&
+            existsSync(join(root, "package.json")))
+            return realPathOf(root);
+        if (dir === dirname(dir))
+            return;
+    }
+};
+// a host without a channel for source maps reads one from the code
+export const appendSourceMap = (code, map) => map ?
+    `${code}\n//# sourceMappingURL=data:application/json;base64,${Buffer.from(JSON.stringify(map)).toString("base64")}`
+    : code;
+export const runtimeSpecifiers = [
+    "arktype",
+    "arktype/codecs",
+    "arktype/graph",
+    "arktype/config",
+    "arktype/errors",
+    "arktype/mutatesInput",
+    "arktype/patterns"
+];
+// what arktype/runtime loads
+export const runtimePackages = ["arktype"];
+// shadow mode keeps arktype, resolving only its config to the runtime
+export const resolvesToRuntime = (specifier, opts) => opts?.runtime !== "arktype" &&
+    !(opts?.shadow && specifier !== "arktype/config");
+export const runtimeVariantOf = (opts) => opts?.optimizeErrors === "size" ?
+    opts.errors === "none" ?
+        "none-lean"
+        : "lean"
+    : opts?.errors === "none" ? "none"
+        : undefined;
+// loaded in place of @ark/schema's runtime, but not in shadow mode
+export const resolvedVariantOf = (opts) => opts?.runtime === "arktype" || opts?.shadow ?
+    undefined
+    : runtimeVariantOf(opts);
+export const schemaSpecifier = /^arktype\/schema(?:\/|$)/;
+// only the runtime has a copy, as other entries load the errors it replaces
+export const variantSpecifierOf = (specifier, variant) => (specifier === "arktype/schema/runtime" ||
+    specifier === `arktype/schema/runtime/${variant}`) ?
+    `arktype/schema/runtime/${variant}`
+    : undefined;
+// arktype/schema's constants for what a program's issues may hold, written again per build
+export const issueFeaturesFile = /[/\\](?:@?ark[/\\]schema|arktype|ark[/\\]type)(?:[/\\]out)?[/\\]shared[/\\]issueFeatures\.[jt]s$/;
+export const writeIssueFeatures = (issues) => Object.entries(issues)
+    .map(([name, holds]) => `export const ${name} = ${holds}\n`)
+    .join("");
+// holdsExpression aside: it follows from the members a build bakes, which a
+// read it didn't see is checked against already
+export const narrowsIssues = (issues) => !!issues &&
+    Object.entries(issues).some(([name, holds]) => !holds && name !== "holdsExpression");
+// not a virtual module like Rolldown's `\0rolldown/runtime.js`, and with the
+// `?v=` hash Vite's dev server adds to a dependency it doesn't prebundle
+export const transformedId = /^[^\0].*\.(?:[cm]?[jt]s|[jt]sx)(?:\?v=[\da-f]+)?$/;
+export const transformedFilterOf = (packages) => ({
+    include: transformedId,
+    // node_modules, unless the innermost package there opts in
+    exclude: packages.length ?
+        new RegExp(`[/\\\\]node_modules[/\\\\](?!(?:${packages.map(name => name.replace(/\./g, "\\.").replace("/", "[/\\\\]")).join("|")})[/\\\\])(?!.*[/\\\\]node_modules[/\\\\])`)
+        : /[/\\]node_modules[/\\]/
+});
+export const driverOptionsOf = (opts, isTestRunner) => ({
+    ...withEnvironment(opts, {
+        production: isProductionEnv(),
+        testing: isTestRunner
+    }),
+    // a standalone module imports what it shares, which the driver serves
+    inline: opts.runtime === "arktype"
+});
+export const reportDiagnostics = (diagnostics, warn, fail = throwError) => {
+    for (const warning of diagnostics?.warnings ?? [])
+        warn(warning);
+    if (diagnostics?.errors.length)
+        fail(diagnostics.errors.join("\n"));
+};
+// what the precompiler throws to say what it can't build, not a crash
+export const isBuildError = (e) => e instanceof Error && (e.name === "Error" || e.name === "ParseError");
+// a bundler prints an error's stack, which would show the precompiler's frames
+export const rethrowAsBuildError = (e) => {
+    if (isBuildError(e))
+        e.stack = "";
+    throw e;
+};
+export const throwBuildError = (message) => rethrowAsBuildError(new Error(message));
+export const packageNameOf = (specifier) => specifier.split("/", specifier.startsWith("@") ? 2 : 1).join("/");
+// arktype's own packages, which read their nodes and import the runtime by design
+export const arkPackageName = /^(?:arktype|arkregex|arksets|@ark\/.+)$/;
+// e.g. @ark/fast-check, which reads arktype's nodes, so imports arktype rather than its runtime
+export const readsNodes = (importer) => {
+    const name = dependencyNameOf(importer);
+    return !!name && /^(?:arksets|@ark\/fast-check)$/.test(name);
+};
+// a dependency importing the runtime ships what another build precompiled
+export const precompiledDependencyOf = (specifier, importer) => {
+    const [, name] = (specifier === "arktype/runtime" && dependencyOf(importer)) || [];
+    return name && !arkPackageName.test(name) ? name : undefined;
+};
+export const mapToSource = (emitted, precompiled, source) => {
+    if (!precompiled)
+        return emitted;
+    const lines = decode(precompiled.mappings);
+    const mappings = decode(emitted.mappings).map(line => line.flatMap((segment) => {
+        if (segment.length === 1)
+            return [segment];
+        const [column, sourceIndex, sourceLine, sourceColumn] = segment;
+        const original = segmentAt(lines[sourceLine], sourceColumn);
+        // what the precompiler wrote maps to no line of the source
+        if (!original)
+            return [];
+        const traced = [
+            column,
+            sourceIndex,
+            original[2],
+            original[3] + sourceColumn - original[0]
+        ];
+        return [segment.length === 5 ? [...traced, segment[4]] : traced];
+    }));
+    return {
+        ...emitted,
+        mappings: encode(mappings),
+        ...(emitted.sourcesContent && { sourcesContent: [source] })
+    };
+};
+// the last segment starting at or before the column, sorted by column
+const segmentAt = (line, column) => {
+    let mapped;
+    for (const segment of line ?? []) {
+        if (segment[0] > column)
+            break;
+        mapped = segment;
+    }
+    return mapped?.length === 1 ? undefined : mapped;
+};
+export const specifierOf = (importer, file) => {
+    const path = relative(dirname(importer), file).split("\\").join("/");
+    return /^\.\.?(?:\/|$)/.test(path) ? path : `./${path}`;
+};

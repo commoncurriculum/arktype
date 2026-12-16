@@ -1,0 +1,10 @@
+import type { StandaloneOptions } from "arktype/internal/standalone.ts";
+import type { PrecompiledModule } from "./precompile.ts";
+export declare const minifiedLengthOf: (code: string) => number;
+export declare const compactedOf: (code: string) => string;
+export declare const minifiedLengthKeepingStrings: (code: string) => number;
+export declare const runtimeReadsOf: (code: string) => string[];
+export declare const combinesChecks: (opts: StandaloneOptions) => boolean;
+export declare const smallerOf: <written>(checkers: written, writeCompiled: () => written, sizeOf: (written: written) => number) => written;
+export declare const shapesPayIn: (written: Record<string, Pick<PrecompiledModule, "modules">>) => boolean;
+export declare const unitsExposingAllowsPays = 6;

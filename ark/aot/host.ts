@@ -244,10 +244,12 @@ const nodeModulesSegment = /[/\\]node_modules(?=[/\\])/g
 const packageInNodeModules =
 	/[/\\]node_modules[/\\]((?:@[^/\\]+[/\\])?[^/\\]+)/y
 
+const viteVersionQuery = /\?v=[\da-f]+$/
+
 // Vite writes / on Windows, and an entry keeps a symlink or 8.3 name like
 // RUNNER~1 where its imports don't
 export const fileOf = (id: string): string =>
-	isAbsolute(id) ? realPathOf(id) : id
+	isAbsolute(id) ? realPathOf(id.replace(viteVersionQuery, "")) : id
 
 export const realPathOf = (path: string): string => {
 	try {
@@ -527,8 +529,10 @@ export const narrowsIssues = (issues: IssueFeatures | undefined): boolean =>
 		([name, holds]) => !holds && name !== "holdsExpression"
 	)
 
-// not a virtual module like Rolldown's `\0rolldown/runtime.js`
-export const transformedId = /^[^\0].*\.(?:[cm]?[jt]s|[jt]sx)$/
+// not a virtual module like Rolldown's `\0rolldown/runtime.js`, and with the
+// `?v=` hash Vite's dev server adds to a dependency it doesn't prebundle
+export const transformedId =
+	/^[^\0].*\.(?:[cm]?[jt]s|[jt]sx)(?:\?v=[\da-f]+)?$/
 
 export const transformedFilterOf = (
 	packages: string[]

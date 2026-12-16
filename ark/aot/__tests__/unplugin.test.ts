@@ -816,6 +816,43 @@ export const describe = (t: { description: string }) => t.description
 		])
 	})
 
+	it("vite's development server compiles a package that opts in, requested with its browser hash", async () => {
+		const root = writeFixture({
+			"package.json": JSON.stringify({ dependencies: { tagged: "1.0.0" } }),
+			...packageFiles(
+				"tagged",
+				{
+					"index.js":
+						'import { type } from "arktype"\n\nexport const Tagged = type({ tag: "string" })\n'
+				},
+				{ ark: { aot: true } }
+			)
+		})
+		symlinkSync(
+			fromHere("..", "..", "type"),
+			join(root, "node_modules/arktype")
+		)
+		const config = viteConfig({}, root)
+		const server = await withNodeEnv("development", () =>
+			createServer({
+				...config,
+				resolve: { ...config.resolve, preserveSymlinks: true }
+			})
+		)
+		try {
+			// as a browser asks for it, with the `?v=` hash Vite's dev server adds
+			const { code } = (await server.environments.client.transformRequest(
+				"/node_modules/tagged/index.js"
+			))!
+			attest([
+				code.includes('type({ tag: "string" })'),
+				code.includes("createValidatorWith")
+			]).equals([false, true])
+		} finally {
+			await server.close()
+		}
+	})
+
 	it("vite's development server rewrites the importers of a changed Type", async () => {
 		const page = (max: number) =>
 			`import { type } from "arktype"\n\nexport const Page = type({ n: "number <= ${max}" })\n`
